@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 title Cetus - one-click install
 echo ==================================================
 echo    Cetus  one-click install / update
