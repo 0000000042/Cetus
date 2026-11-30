@@ -198,7 +198,7 @@ def get_pool(workers=None):
     return _POOL
 
 
-def analyse(rgb, wavelets=WAVELETS, levels=9, size=512, channels=(0, 1, 2), iters=40, parallel=True):
+def analyse(rgb, wavelets=WAVELETS, levels=9, size=512, channels=(0, 1, 2), iters=40, parallel=False):
     """
     Full analysis of one image (or region). channels=(0,1,2) RGB as in [2]; channels="Y" uses luminance (fast).
     Returns dict: table[wavelet] (mean global complexity over channels x orientations), optimal, C, tau,

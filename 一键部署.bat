@@ -1,6 +1,11 @@
 @echo off
 chcp 65001 >nul
 title Cetus - one-click install
+if exist "%~dp0tools\run_source.ps1" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\run_source.ps1" %*
+  if errorlevel 1 pause
+  exit /b
+)
 echo ==================================================
 echo    Cetus  one-click install / update
 echo    No Python, no admin rights needed. Just wait.

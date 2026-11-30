@@ -9,6 +9,7 @@ __pycache__/
 *.bin
 *.pt
 runtime/
+.venv/
 runtime.zip
 deps/
 模型/

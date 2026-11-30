@@ -2,6 +2,10 @@
 # 不需要 Python，不需要管理员权限。装到 %USERPROFILE%\DFY\Cetus，并在桌面和开始菜单建快捷方式。
 # 再运行一次 = 更新/修复（已下载的文件会跳过，断了的下载会续传）。
 $ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'tools\run_source.ps1')) {
+  & (Join-Path $PSScriptRoot 'tools\run_source.ps1') @args
+  exit $LASTEXITCODE
+}
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 $Owner = '0000000042'; $Repo = 'Cetus'; $Tag = 'v1.0.0'

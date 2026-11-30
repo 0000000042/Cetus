@@ -28,7 +28,9 @@ class Detector:
     def __init__(self, model_path):
         import onnxruntime as ort
         so = ort.SessionOptions()
-        so.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
+        so.intra_op_num_threads = min(2, os.cpu_count() or 1)
+        so.inter_op_num_threads = 1
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self.sess = ort.InferenceSession(str(model_path), so, providers=["CPUExecutionProvider"])
         self.inp = self.sess.get_inputs()[0].name
         shp = self.sess.get_inputs()[0].shape
@@ -37,13 +39,13 @@ class Detector:
 
     def run(self, im, conf=0.25, iou=0.7):
         W, H = im.size; s = self.size
-        r = min(s / W, s / H); nw, nh = int(round(W * r)), int(round(H * r))
+        r = min(s / W, s / H); nw, nh = max(1, round(W * r)), max(1, round(H * r))
         dw, dh = (s - nw) / 2, (s - nh) / 2
         py, px = int(round(dh - 0.1)), int(round(dw - 0.1))       # same rounding as Ultralytics LetterBox
-        arr = resize_linear(np.asarray(im, dtype=np.float32), nw, nh)
-        canvas = np.full((s, s, 3), 114, dtype=np.float32)
-        canvas[py:py + nh, px:px + nw] = arr
-        x = canvas.transpose(2, 0, 1)[None] / 255.0
+        arr = resize_linear(np.asarray(im), nw, nh)
+        x = np.full((1, 3, s, s), 114, dtype=np.float32)
+        x[0, :, py:py + nh, px:px + nw] = arr.transpose(2, 0, 1)
+        x /= 255.0
         out = self.sess.run(None, {self.inp: x})[0][0]          # (84, N)
         boxes, scores = out[:4].T, out[4:].T                    # (N,4) cx cy w h ; (N,80)
         person_max = float(scores[:, PERSON].max())
@@ -68,15 +70,21 @@ class Detector:
 def resize_linear(a, nw, nh):
     """Bilinear resize matching OpenCV INTER_LINEAR (half-pixel centres, no anti-aliasing), so results match Ultralytics."""
     H, W = a.shape[:2]
-    if (W, H) == (nw, nh): return np.round(a)
+    if (W, H) == (nw, nh): return a
     fx = (np.arange(nw) + 0.5) * (W / nw) - 0.5; fy = (np.arange(nh) + 0.5) * (H / nh) - 0.5
     fx = np.clip(fx, 0, W - 1); fy = np.clip(fy, 0, H - 1)
     x0 = np.floor(fx).astype(int); y0 = np.floor(fy).astype(int)
     x1 = np.minimum(x0 + 1, W - 1); y1 = np.minimum(y0 + 1, H - 1)
     wx = (fx - x0)[None, :, None]; wy = (fy - y0)[:, None, None]
-    top = a[y0][:, x0] * (1 - wx) + a[y0][:, x1] * wx
-    bot = a[y1][:, x0] * (1 - wx) + a[y1][:, x1] * wx
-    return np.round(top * (1 - wy) + bot * wy)
+    result = np.empty((nh, nw, a.shape[2]), dtype=np.uint8)
+    for start in range(0, nh, 32):
+        rows = slice(start, start + 32)
+        upper = y0[rows, None]
+        lower = y1[rows, None]
+        top = a[upper, x0] * (1 - wx) + a[upper, x1] * wx
+        bot = a[lower, x0] * (1 - wx) + a[lower, x1] * wx
+        result[rows] = np.round(top * (1 - wy[rows]) + bot * wy[rows])
+    return result
 
 def nms(b, s, thr):
     order = s.argsort()[::-1]; keep = []
@@ -100,7 +108,10 @@ def pick_font(cands, size, override=None):
     except TypeError: return ImageFont.load_default()
 
 def hex2rgb(h):
-    h = h.strip().lstrip("#"); return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    h = h.strip().removeprefix("#")
+    if len(h) != 6 or any(c not in "0123456789abcdefABCDEF" for c in h):
+        raise ValueError("颜色应为 #RRGGBB")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 def tsize(d, s, f):
     l, t, r, b = d.textbbox((0, 0), s, font=f); return r - l, b - t
@@ -189,6 +200,8 @@ def annotate(det, path, out_dir, opts, cmap, log):
     except Exception: pass
     im = im.convert("RGB"); W, H = im.size
     dets, pmax = det.run(im, conf=opts["conf"])
+    if opts.get("pedestrian_precision"):
+        dets = [row for row in dets if row[0] != "person" or row[1] >= 0.81]
     color = hex2rgb(opts["color"]); s = max(W, H) / 1600; w = max(2, int(3 * s))
     f_cn = pick_font(FONT_CANDIDATES, max(14, int(26 * s)))
     f_mono = pick_font(MONO_CANDIDATES, max(12, int(20 * s)))
@@ -241,10 +254,11 @@ def annotate(det, path, out_dir, opts, cmap, log):
     d.rectangle([rx - pad // 2, pad + 3, rx + pw + pad // 2, pad + hh + pad * 2 - 3], fill=color + (240,))
     d.text((rx, pad * 2 - 2), ptxt, font=f_mono, fill=(255, 255, 255, 255))
     if opts["title"]: vertical_title(d, opts["title"], f_title, W, H, color)
-    res = Image.alpha_composite(im.convert("RGBA"), ov).convert("RGB")
+    im.paste(ov, mask=ov.getchannel("A"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    res.save(out_dir / (path.stem + "_HUD.jpg"), quality=95)
+    im.save(out_dir / (path.stem + "_HUD.jpg"), quality=95)
     json.dump({"file": path.name, "model": det.model_name, "conf_threshold": opts["conf"], "person_max_conf": round(pmax, 4),
+               "person_threshold": max(0.81, opts["conf"]) if opts.get("pedestrian_precision") else opts["conf"],
                "detections": [{"class": n, "conf": round(c, 4), "xyxy": [round(v, 1) for v in b]} for n, c, b in dets],
                "originality": {"method": "wavelet hidden Markov tree statistical complexity (Milovanović & Rajković 2013; Rajković & Milovanović 2015)",
                                "settings": opts.get("orig"), "reference_person_C": refC, "regions": orig} if opts.get("orig") else None},
@@ -256,13 +270,15 @@ def list_inputs(p):
     if p.is_file(): return [p]
     return sorted(x for x in p.iterdir() if x.suffix.lower() in EXTS and not x.stem.endswith("_HUD"))
 
-HOME_DIR = Path(os.environ.get("DFY_HUD_HOME") or Path(sys.executable).resolve().parent)
+HOME_DIR = Path(os.environ.get("DFY_HUD_HOME") or (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR.parent))
 
 def find_models():
-    ms = sorted((APP_DIR / "models").glob("*.onnx"))
-    exe_dir = HOME_DIR
-    ms += sorted(x for x in exe_dir.glob("*.onnx") if x not in ms)
-    return ms
+    dirs = (HOME_DIR / "models", HOME_DIR, APP_DIR / "models", APP_DIR)
+    models = [p for d in dirs for p in sorted(d.glob("*.onnx"))]
+    if os.environ.get("CETUS_MODEL_DIR"):
+        models.extend(sorted(Path(os.environ["CETUS_MODEL_DIR"]).glob("yolo*.onnx")))
+    models = list(dict.fromkeys(models))
+    return sorted(models, key=lambda p: p.name.lower() != "yolo11s.onnx")
 
 def load_labels():
     for p in [HOME_DIR / "label_map.json", APP_DIR / "label_map.json"]:
@@ -271,17 +287,22 @@ def load_labels():
             except Exception: pass
     return {}
 
-def process(inp, out, opts, model, log):
-    det = Detector(model); cmap = load_labels()
+def process(inp, out, opts, model, log, *, strict=False):
     files = list_inputs(inp)
-    if not files: log("没有找到图片（支持 jpg/png/webp/tif/bmp）"); return 0
+    if not files:
+        if strict: raise ValueError("没有找到图片（支持 jpg/png/webp/tif/bmp）")
+        log("没有找到图片（支持 jpg/png/webp/tif/bmp）"); return 0
+    det = Detector(model); cmap = load_labels()
     out = Path(out) if out else (Path(inp) if Path(inp).is_dir() else Path(inp).parent) / "HUD输出"
     log(f"模型 {det.model_name}，共 {len(files)} 张，输出到：{out}")
     n = 0
     for f in files:
         try: annotate(det, f, out, opts, cmap, log); n += 1
         except Exception as e: log(f"{f.name} 处理失败：{e}")
-    log(f"完成：{n}/{len(files)} 张"); return n
+    log(f"完成：{n}/{len(files)} 张")
+    if strict and n != len(files):
+        raise RuntimeError(f"{len(files) - n} 张处理失败")
+    return n
 
 # ---------------- GUI ----------------
 def gui():
@@ -290,7 +311,19 @@ def gui():
     except Exception: pass
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root = tk.Tk(); root.title("AI 识别框工具 · DFY HUD（离线）"); root.geometry("820x640")
+    root = tk.Tk(); root.title("Cetus · AI 识别框工具")
+    scale = root.winfo_fpixels("1i") / 96
+    width = min(root.winfo_screenwidth() - 40, round(880 * scale))
+    height = min(root.winfo_screenheight() - 100, round(600 * scale))
+    root.geometry(f"{width}x{height}")
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background="#ece9d8", foreground="#17263a")
+    style.configure("TButton", padding=(7, 3))
+    style.configure("Run.TButton", background="#24733e", foreground="white")
+    style.map("Run.TButton", background=[("active", "#31854d"), ("disabled", "#748877")])
+    tk.Label(root, text="Cetus  /  离线识别工作站", anchor="w", padx=12, pady=5,
+             background="#2159a8", foreground="white", font=("Tahoma", 11, "bold")).pack(fill="x")
     q = queue.Queue()
     v = {k: tk.StringVar(value=d) for k, d in [("inp", ""), ("out", ""), ("scene", "GATE"), ("title", ""), ("conf", "0.25"), ("color", "#E8462E")]}
     sp = tk.BooleanVar(value=False)
@@ -311,27 +344,37 @@ def gui():
         if p: v["out"].set(p)
     row(0, "输入文件夹", "inp", ("选文件夹", pick_dir))
     ttk.Button(frm, text="或选单张照片", command=pick_file).grid(row=1, column=2, padx=4, sticky="w")
-    row(2, "输出文件夹（留空=输入旁的“HUD输出”）", "out", ("选择", pick_out))
+    row(2, "输出文件夹（可留空）", "out", ("选择", pick_out))
     row(3, "场景名（左上角）", "scene"); row(4, "竖排标题（可留空）", "title")
     row(5, "最低置信度", "conf"); row(6, "HUD 颜色", "color")
     ttk.Label(frm, text="模型").grid(row=7, column=0, sticky="w", pady=4)
     ttk.Combobox(frm, textvariable=mv, values=[m.name for m in models], state="readonly", width=40).grid(row=7, column=1, sticky="w")
-    ttk.Checkbutton(frm, text="也画出 person 框（默认只画物体，即空镜头模式）", variable=sp).grid(row=8, column=1, sticky="w", pady=4)
+    person_row = ttk.Frame(frm); person_row.grid(row=8, column=1, sticky="w", pady=4)
+    ttk.Checkbutton(person_row, text="显示行人框", variable=sp).pack(side="left")
+    ped = tk.BooleanVar(value=False)
+    ttk.Checkbutton(person_row, text="街景行人高精度（0.81）", variable=ped,
+                    command=lambda: sp.set(True) if ped.get() else None).pack(side="left", padx=8)
     ov_on = tk.BooleanVar(value=False); ov_mode = tk.StringVar(value="快速（亮度）"); ov_reg = tk.StringVar(value="识别框+网格")
     ov_size = tk.StringVar(value="256")
-    of = ttk.Frame(frm); of.grid(row=9, column=1, sticky="w", pady=2)
+    of = ttk.Frame(frm); of.grid(row=9, column=0, columnspan=3, sticky="w", pady=2)
     ttk.Checkbutton(of, text="原生性分析（小波复杂度）", variable=ov_on).pack(side="left")
     ttk.Combobox(of, textvariable=ov_mode, values=["快速（亮度）", "精确（RGB，论文原法）"], state="readonly", width=18).pack(side="left", padx=4)
     ttk.Combobox(of, textvariable=ov_reg, values=["识别框+网格", "只用识别框", "只用网格"], state="readonly", width=11).pack(side="left", padx=4)
     ttk.Label(of, text="方块").pack(side="left"); ttk.Combobox(of, textvariable=ov_size, values=["256", "512"], state="readonly", width=5).pack(side="left")
-    logbox = tk.Text(frm, height=14, wrap="word"); logbox.grid(row=11, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+    logbox = tk.Text(frm, height=7, wrap="word", background="#101d2e", foreground="#cae7d2",
+                     font=("Consolas", 10), padx=8, pady=5)
+    logbox.grid(row=11, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
     frm.columnconfigure(1, weight=1); frm.rowconfigure(11, weight=1)
     def log(m): q.put(m)
     def pump():
         while not q.empty():
-            logbox.insert("end", q.get() + "\n"); logbox.see("end")
+            msg = q.get()
+            if msg is None:
+                btn.state(["!disabled"])
+            else:
+                logbox.insert("end", msg + "\n"); logbox.see("end")
         root.after(150, pump)
-    btn = ttk.Button(frm, text="开始识别", command=lambda: start())
+    btn = ttk.Button(frm, text="开始识别", style="Run.TButton", command=lambda: start())
     btn.grid(row=10, column=1, sticky="w", pady=8)
     def open_labels():
         p = HOME_DIR / "label_map.json"
@@ -341,7 +384,9 @@ def gui():
     ttk.Button(frm, text="编辑中文标签表", command=open_labels).grid(row=10, column=2, sticky="w", pady=8)
     def start():
         if not v["inp"].get(): messagebox.showwarning("缺少输入", "请先选择照片文件夹或单张照片"); return
-        try: conf = float(v["conf"].get()); hex2rgb(v["color"].get())
+        try:
+            conf = float(v["conf"].get()); hex2rgb(v["color"].get())
+            if not 0 <= conf <= 1: raise ValueError("conf")
         except Exception: messagebox.showwarning("参数错误", "置信度要是 0–1 的数字，颜色写成 #RRGGBB"); return
         model = next((m for m in models if m.name == mv.get()), None)
         if not model: messagebox.showerror("没有模型", "models 文件夹里没有 .onnx 模型"); return
@@ -350,11 +395,13 @@ def gui():
             opts["orig"] = {"mode": "fast" if ov_mode.get().startswith("快速") else "exact",
                             "regions": {"识别框+网格": "both", "只用识别框": "boxes", "只用网格": "grid"}[ov_reg.get()],
                             "size": int(ov_size.get()), "grid": 3}
+        opts["pedestrian_precision"] = ped.get()
+        inp, out = v["inp"].get(), v["out"].get().strip()
         btn.state(["disabled"])
         def work():
-            try: process(v["inp"].get(), v["out"].get().strip(), opts, model, log)
+            try: process(inp, out, opts, model, log)
             except Exception: log("出错：\n" + traceback.format_exc())
-            finally: root.after(0, lambda: btn.state(["!disabled"]))
+            finally: q.put(None)
         threading.Thread(target=work, daemon=True).start()
     log("说明：所有框和数字都来自 YOLO11 在你照片上的真实推理；person 显示的是模型给人这一类的最高置信度。")
     log("每张输出图旁会生成同名 JSON 记录。中文标签可改程序旁的 label_map.json。")
@@ -366,13 +413,24 @@ def cli(argv):
     ap.add_argument("--model", default=""); ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--title", default=""); ap.add_argument("--scene", default="GATE")
     ap.add_argument("--color", default="#E8462E"); ap.add_argument("--show-person", action="store_true")
+    ap.add_argument("--pedestrian-precision", action="store_true", help="use a 0.81 minimum for person boxes (YOLO11s street scenes)")
     ap.add_argument("--orig", choices=["fast", "exact"], help="原生性分析")
     ap.add_argument("--regions", choices=["both", "boxes", "grid"], default="both"); ap.add_argument("--size", type=int, default=256)
     a = ap.parse_args(argv)
     model = a.model or (find_models()[0] if find_models() else "")
-    opts = {"conf": a.conf, "color": a.color, "scene": a.scene, "title": a.title, "show_person": a.show_person}
+    if not model or not Path(model).is_file(): ap.error("未找到 ONNX 模型，请指定 --model 文件路径")
+    if not 0 <= a.conf <= 1: ap.error("--conf must be between 0 and 1")
+    try: hex2rgb(a.color)
+    except ValueError as exc: ap.error(str(exc))
+    opts = {"conf": a.conf, "color": a.color, "scene": a.scene, "title": a.title, "show_person": a.show_person,
+            "pedestrian_precision": a.pedestrian_precision}
     if a.orig: opts["orig"] = {"mode": a.orig, "regions": a.regions, "size": a.size, "grid": 3}
-    return process(a.src, a.out, opts, model, print)
+    try:
+        process(a.src, a.out, opts, model, print, strict=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
 
 def compare(argv):
     """成对比较（论文 2015 的做法）：两张图的全局复杂度表，7 种小波，RGB 各通道。"""
@@ -394,9 +452,9 @@ def compare(argv):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--cli":
-        cli(sys.argv[2:])
+        sys.exit(cli(sys.argv[2:]))
     elif len(sys.argv) > 1 and sys.argv[1] == "--compare":
-        compare(sys.argv[2:])
+        sys.exit(compare(sys.argv[2:]))
     else:
         try:
             gui()
