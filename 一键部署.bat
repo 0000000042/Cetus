@@ -20,10 +20,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager
 if not exist "%PS1%" (
   echo.
   echo Download failed. Check your internet connection and run this file again.
-  goto end
+  exit /b 1
 )
 :run
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%"
-:end
-echo.
-pause
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
+set "INSTALL_EXIT=%ERRORLEVEL%"
+if not "%INSTALL_EXIT%"=="0" pause
+exit /b %INSTALL_EXIT%

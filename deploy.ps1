@@ -8,16 +8,25 @@ if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'tools\run_source.ps1')) {
 }
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-$Owner = '0000000042'; $Repo = 'Cetus'; $Tag = 'v1.0.0'
+$Owner = '0000000042'; $Repo = 'Cetus'; $Tag = 'v1.1.0'
+$ArchiveSHA256 = '2e48c88555b5ecfcbc36c662ec74f8bbef239a5be08b25a7be3a2bff7d84d5fa'
 $Name  = 'Cetus AI识别框工具'
-$Root  = Join-Path $env:USERPROFILE 'DFY'
-$Dest  = Join-Path $Root $Repo
+$Dest  = if ($env:CETUS_INSTALL_ROOT) { $env:CETUS_INSTALL_ROOT } else { Join-Path $env:USERPROFILE 'DFY\Cetus' }
 $Base  = "https://github.com/$Owner/$Repo/releases/download/$Tag"
 $NeedGB = 1
 
 function Say($m, $c = 'Cyan') { Write-Host $m -ForegroundColor $c }
+function Get-ArchiveHash([string]$Path) {
+  $hash = [Security.Cryptography.SHA256]::Create()
+  $stream = [IO.File]::OpenRead($Path)
+  try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') }
+  finally { $stream.Dispose(); $hash.Dispose() }
+}
 function Fetch([string]$Url, [string]$Out) {
-  if (Test-Path -LiteralPath $Out) { Say "  已有 $(Split-Path $Out -Leaf)，跳过" 'DarkGray'; return }
+  if ((Test-Path -LiteralPath $Out) -and (Get-ArchiveHash $Out) -eq $ArchiveSHA256) {
+    Say "  已校验 $(Split-Path $Out -Leaf)" 'DarkGray'
+    return
+  }
   $dir = Split-Path $Out
   if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   $part = "$Out.part"
@@ -29,6 +38,10 @@ function Fetch([string]$Url, [string]$Out) {
     $ok = ($LASTEXITCODE -eq 0)
   }
   if (-not $ok) { Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing }
+  if ((Get-ArchiveHash $part) -ne $ArchiveSHA256) {
+    Remove-Item -LiteralPath $part
+    throw '下载包校验失败，请重试。 / Download checksum mismatch. Please retry.'
+  }
   Move-Item -Force -LiteralPath $part -Destination $Out
 }
 function Unzip([string]$Zip, [string]$To) {
@@ -36,8 +49,10 @@ function Unzip([string]$Zip, [string]$To) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $z = [IO.Compression.ZipFile]::OpenRead($Zip)
   try {
-    foreach ($e in $z.Entries) {
+    # Install the version-specific runtime before replacing the launcher.
+    foreach ($e in ($z.Entries | Sort-Object { [int]($_.FullName -eq 'Cetus.exe') })) {
       $p = Join-Path $To $e.FullName
+      if ($e.FullName -eq 'label_map.json' -and (Test-Path -LiteralPath $p)) { continue }
       if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $p | Out-Null; continue }
       $d = Split-Path $p; if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
       [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $p, $true)
@@ -95,22 +110,29 @@ function Shortcut([string]$Title, [string]$Target, [string]$Icon) {
 try {
   Say "== $Name 一键部署 / one-click install ==" 'Green'
   Say "安装位置 / Install to: $Dest"
-  $drive = (Get-Item $env:USERPROFILE).PSDrive
+  New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+  $drive = (Get-Item -LiteralPath $Dest).PSDrive
   $free = [math]::Round((Get-PSDrive $drive.Name).Free / 1GB, 1)
   if ($free -lt $NeedGB) { throw "磁盘空间不够：需要约 $NeedGB GB，现在只剩 $free GB。" }
-  New-Item -ItemType Directory -Force -Path $Dest | Out-Null
   $dl = Join-Path $Dest '_download'
 
-  Fetch "$Base/Cetus-win64.zip" (Join-Path $dl 'Cetus-win64.zip')
-  Unzip (Join-Path $dl 'Cetus-win64.zip') $Dest
-  Fetch "$Base/yolo11s.onnx" (Join-Path $Dest 'yolo11s.onnx')
+  $archive = Join-Path $PSScriptRoot 'Cetus-win64.zip'
+  if (Test-Path -LiteralPath $archive) {
+    if ((Get-ArchiveHash $archive) -ne $ArchiveSHA256) { throw "本地压缩包不匹配 / Wrong ZIP for $Tag" }
+  } else {
+    $archive = Join-Path $dl "Cetus-$Tag-win64.zip"
+    Fetch "$Base/Cetus-win64.zip" $archive
+  }
+  Unzip $archive $Dest
   $Launch = Join-Path $Dest 'Cetus.exe'
-  Shortcut $Name $Launch $Launch
+  if ($env:CETUS_NO_SHORTCUTS -ne '1') { Shortcut $Name $Launch $Launch }
 
   Say ''
-  Say "完成！Done! 桌面快捷方式 / Desktop shortcut: $Name" 'Green'
+  Say "完成！Done! $Name $Tag" 'Green'
   Say "程序文件在：$Dest"
-  Start-Process -FilePath $Launch -WorkingDirectory (Split-Path $Launch)
+  if ($env:CETUS_NO_LAUNCH -ne '1') {
+    Start-Process -FilePath $Launch -WorkingDirectory (Split-Path $Launch)
+  }
   exit 0
 } catch {
   Say ''
