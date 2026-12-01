@@ -1,22 +1,39 @@
 # -*- coding: utf-8 -*-
 """
 AI 识别框工具 (DFY HUD): offline version.
-Runs real YOLO11 detection on photos (ONNX Runtime, CPU, no internet needed) and draws a red-orange recognition HUD.
+Runs real YOLO11 detection on photos (ONNX Runtime on the CPU, or a discrete GPU via DirectML; no internet needed)
+and draws a red-orange recognition HUD.
+Shared module: canonical copy in Cetus/src; Sextans carries an identical copy (Sextans/tools/sync_shared.py).
 - Every box and confidence is a real model output; person: x.xx is the highest real confidence the model gave the person class in that image.
 - Each output image gets a JSON log of the same name.
 Double-click for the GUI; command-line use is also supported:
   AI识别框工具.exe --cli <input file or folder> [--out DIR] [--title TEXT] [--scene NAME] [--conf 0.25] [--show-person] [--model PATH]
 Model: Ultralytics YOLO11 (AGPL-3.0); commercial use requires a separate Ultralytics licence.
 """
-import json, os, sys, threading, queue, traceback, argparse
+import json, os, sys, threading, queue, traceback, argparse, functools
+from collections import Counter
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+import dfy_runtime
 
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 NAMES = ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush"]
 PERSON = 0
 EXTS = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")
+# Street-pedestrian precision mode: person-only minimum confidence, fitted per model with tools/fit_detection.py
+# (best F1 on Penn-Fudan FudanPed, evaluated on the held-out PennPed half). Other models fall back to the
+# YOLO11s value and say so. Re-fitted 2026-12 with dfy_runtime: yolo11s 0.81, held-out F1 0.780 -> 0.918
+# (FP 148 -> 6); the general coco128 fit stays at the 0.25 default.
+PEDESTRIAN_CONF = {"yolo11s.onnx": 0.81}
+PEDESTRIAN_FALLBACK = 0.81
+
+
+def pedestrian_threshold(model_name):
+    """(threshold, calibrated) for the street-pedestrian precision mode."""
+    value = PEDESTRIAN_CONF.get(Path(model_name).name.lower())
+    return (value, True) if value is not None else (PEDESTRIAN_FALLBACK, False)
 WIN_FONTS = os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts")
 FONT_CANDIDATES = [os.path.join(WIN_FONTS, f) for f in ("simsun.ttc", "msmincho.ttc", "simhei.ttf", "msyh.ttc", "mingliub.ttc")] + [
     "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]
@@ -25,17 +42,16 @@ MONO_CANDIDATES = [os.path.join(WIN_FONTS, f) for f in ("consolab.ttf", "consola
 
 # ---------------- inference ----------------
 class Detector:
-    def __init__(self, model_path):
-        import onnxruntime as ort
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = min(2, os.cpu_count() or 1)
-        so.inter_op_num_threads = 1
-        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self.sess = ort.InferenceSession(str(model_path), so, providers=["CPUExecutionProvider"])
+    def __init__(self, model_path, log=None):
+        self.sess = dfy_runtime.Model(model_path, log=log)          # discrete GPU if present, else tuned CPU
         self.inp = self.sess.get_inputs()[0].name
         shp = self.sess.get_inputs()[0].shape
         self.size = shp[2] if isinstance(shp[2], int) else 640
         self.model_name = Path(model_path).name
+
+    @property
+    def device(self):
+        return self.sess.device
 
     def run(self, im, conf=0.25, iou=0.7):
         W, H = im.size; s = self.size
@@ -200,8 +216,9 @@ def annotate(det, path, out_dir, opts, cmap, log):
     except Exception: pass
     im = im.convert("RGB"); W, H = im.size
     dets, pmax = det.run(im, conf=opts["conf"])
-    if opts.get("pedestrian_precision"):
-        dets = [row for row in dets if row[0] != "person" or row[1] >= 0.81]
+    person_floor = pedestrian_threshold(det.model_name)[0] if opts.get("pedestrian_precision") else 0.0
+    if person_floor:
+        dets = [row for row in dets if row[0] != "person" or row[1] >= person_floor]
     color = hex2rgb(opts["color"]); s = max(W, H) / 1600; w = max(2, int(3 * s))
     f_cn = pick_font(FONT_CANDIDATES, max(14, int(26 * s)))
     f_mono = pick_font(MONO_CANDIDATES, max(12, int(20 * s)))
@@ -256,19 +273,32 @@ def annotate(det, path, out_dir, opts, cmap, log):
     if opts["title"]: vertical_title(d, opts["title"], f_title, W, H, color)
     im.paste(ov, mask=ov.getchannel("A"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    im.save(out_dir / (path.stem + "_HUD.jpg"), quality=95)
+    stem = output_stem(path)
+    im.save(out_dir / (stem + "_HUD.jpg"), quality=95)
     json.dump({"file": path.name, "model": det.model_name, "conf_threshold": opts["conf"], "person_max_conf": round(pmax, 4),
-               "person_threshold": max(0.81, opts["conf"]) if opts.get("pedestrian_precision") else opts["conf"],
+               "person_threshold": max(person_floor, opts["conf"]),
                "detections": [{"class": n, "conf": round(c, 4), "xyxy": [round(v, 1) for v in b]} for n, c, b in dets],
                "originality": {"method": "wavelet hidden Markov tree statistical complexity (Milovanović & Rajković 2013; Rajković & Milovanović 2015)",
                                "settings": opts.get("orig"), "reference_person_C": refC, "regions": orig} if opts.get("orig") else None},
-              open(out_dir / (path.stem + "_HUD.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+              open(out_dir / (stem + "_HUD.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     log(f"{path.name}  →  {len(dets)} 个框，person 最高 {pmax:.3f}")
 
 def list_inputs(p):
     p = Path(p)
     if p.is_file(): return [p]
     return sorted(x for x in p.iterdir() if x.suffix.lower() in EXTS and not x.stem.endswith("_HUD"))
+
+@functools.lru_cache(maxsize=32)
+def _stem_counts(folder, _mtime_ns):
+    return Counter(p.stem.lower() for p in Path(folder).iterdir() if p.suffix.lower() in EXTS)
+
+def output_stem(path):
+    """Stem for result files: <stem>, or <stem>_<ext> when the same folder also holds another image with that stem
+    (a.jpg + a.png) so the two results do not overwrite each other. Same rule as UrsaMajor's annotated_names."""
+    path = Path(path)
+    try: counts = _stem_counts(str(path.parent), path.parent.stat().st_mtime_ns)
+    except OSError: return path.stem
+    return f"{path.stem}_{path.suffix[1:].lower()}" if counts[path.stem.lower()] > 1 else path.stem
 
 HOME_DIR = Path(os.environ.get("DFY_HUD_HOME") or (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR.parent))
 
@@ -292,9 +322,12 @@ def process(inp, out, opts, model, log, *, strict=False):
     if not files:
         if strict: raise ValueError("没有找到图片（支持 jpg/png/webp/tif/bmp）")
         log("没有找到图片（支持 jpg/png/webp/tif/bmp）"); return 0
-    det = Detector(model); cmap = load_labels()
+    det = Detector(model, log); cmap = load_labels()
     out = Path(out) if out else (Path(inp) if Path(inp).is_dir() else Path(inp).parent) / "HUD输出"
-    log(f"模型 {det.model_name}，共 {len(files)} 张，输出到：{out}")
+    log(f"模型 {det.model_name} · {det.device}，共 {len(files)} 张，输出到：{out}")
+    if opts.get("pedestrian_precision"):
+        floor, calibrated = pedestrian_threshold(det.model_name)
+        log(f"街景行人高精度：person ≥ {floor:.2f}" + ("" if calibrated else f"（{det.model_name} 未校准，沿用 YOLO11s 的值）"))
     n = 0
     for f in files:
         try: annotate(det, f, out, opts, cmap, log); n += 1
@@ -352,7 +385,7 @@ def gui():
     person_row = ttk.Frame(frm); person_row.grid(row=8, column=1, sticky="w", pady=4)
     ttk.Checkbutton(person_row, text="显示行人框", variable=sp).pack(side="left")
     ped = tk.BooleanVar(value=False)
-    ttk.Checkbutton(person_row, text="街景行人高精度（0.81）", variable=ped,
+    ttk.Checkbutton(person_row, text="街景行人高精度（person 用校准阈值）", variable=ped,
                     command=lambda: sp.set(True) if ped.get() else None).pack(side="left", padx=8)
     ov_on = tk.BooleanVar(value=False); ov_mode = tk.StringVar(value="快速（亮度）"); ov_reg = tk.StringVar(value="识别框+网格")
     ov_size = tk.StringVar(value="256")
@@ -405,6 +438,7 @@ def gui():
         threading.Thread(target=work, daemon=True).start()
     log("说明：所有框和数字都来自 YOLO11 在你照片上的真实推理；person 显示的是模型给人这一类的最高置信度。")
     log("每张输出图旁会生成同名 JSON 记录。中文标签可改程序旁的 label_map.json。")
+    log("本机：" + dfy_runtime.describe())
     pump(); root.mainloop()
 
 def cli(argv):
@@ -413,7 +447,7 @@ def cli(argv):
     ap.add_argument("--model", default=""); ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--title", default=""); ap.add_argument("--scene", default="GATE")
     ap.add_argument("--color", default="#E8462E"); ap.add_argument("--show-person", action="store_true")
-    ap.add_argument("--pedestrian-precision", action="store_true", help="use a 0.81 minimum for person boxes (YOLO11s street scenes)")
+    ap.add_argument("--pedestrian-precision", action="store_true", help="person-only calibrated minimum (YOLO11s: 0.81)")
     ap.add_argument("--orig", choices=["fast", "exact"], help="原生性分析")
     ap.add_argument("--regions", choices=["both", "boxes", "grid"], default="both"); ap.add_argument("--size", type=int, default=256)
     a = ap.parse_args(argv)

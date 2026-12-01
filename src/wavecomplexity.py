@@ -25,6 +25,9 @@ Not specified in the papers (choices made here, marked RECON):
   * normalisation of C to [0,1]: H(S) / (number_of_nodes * log 2)
   * local complexity per scale is the marginal state entropy of that scale under the fitted model
   * EM initialisation, iteration count, periodic boundary extension (needed for an exact dyadic tree)
+Parallelism: the (wavelet, channel) fits run in a spawn process pool sized by dfy_runtime.worker_processes()
+(one per physical core, bounded by free RAM; DFY_WORKERS overrides). Results are identical to the serial run.
+Shared module: canonical copy in Cetus/src; Sextans carries an identical copy (Sextans/tools/sync_shared.py).
 """
 import warnings
 import numpy as np
@@ -192,13 +195,14 @@ def get_pool(workers=None):
     """Lazily created process pool (spawn-safe: only call from code guarded by __main__)."""
     global _POOL
     if _POOL is None:
-        import multiprocessing as mp, os
-        n = workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+        import multiprocessing as mp
+        from dfy_runtime import worker_processes
+        n = workers or worker_processes()
         _POOL = mp.get_context("spawn").Pool(n) if n > 1 else False
     return _POOL
 
 
-def analyse(rgb, wavelets=WAVELETS, levels=9, size=512, channels=(0, 1, 2), iters=40, parallel=False):
+def analyse(rgb, wavelets=WAVELETS, levels=9, size=512, channels=(0, 1, 2), iters=40, parallel=True):
     """
     Full analysis of one image (or region). channels=(0,1,2) RGB as in [2]; channels="Y" uses luminance (fast).
     Returns dict: table[wavelet] (mean global complexity over channels x orientations), optimal, C, tau,

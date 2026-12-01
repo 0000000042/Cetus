@@ -1,16 +1,28 @@
-# Launch this checkout with an isolated CPU runtime. Python 3.12 x64 recommended.
+# Launch this checkout from source in its own .venv (Python 3.11-3.14 x64). onnxruntime-directml uses a discrete
+# GPU through DirectML when there is one and the CPU everywhere else.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $python = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $python)) {
     $bootstrap = if ($env:CETUS_PYTHON) { $env:CETUS_PYTHON } else { 'python' }
     & $bootstrap -m venv (Join-Path $root '.venv')
-    if ($LASTEXITCODE) { throw 'Install Python 3.12 x64 with tkinter, then retry.' }
+    if ($LASTEXITCODE) { throw 'Install Python 3.11-3.14 x64 with tkinter, then retry.' }
 }
-& $python -c "import importlib.util as u, sys; sys.exit(not all(u.find_spec(n) for n in ('tkinter','numpy','PIL','onnxruntime','pywt')))"
-if ($LASTEXITCODE) {
+# exit 2: an older checkout installed the CPU-only onnxruntime, which cannot coexist with onnxruntime-directml
+$check = @'
+import importlib.metadata as m, importlib.util as u, sys
+def has(dist):
+    try: return bool(m.version(dist))
+    except m.PackageNotFoundError: return False
+if has('onnxruntime'): sys.exit(2)
+sys.exit(0 if has('onnxruntime-directml') and all(u.find_spec(n) for n in ('tkinter', 'numpy', 'PIL', 'onnxruntime', 'pywt')) else 1)
+'@
+& $python -c $check
+$state = $LASTEXITCODE
+if ($state -eq 2) { & $python -m pip uninstall -y onnxruntime }
+if ($state) {
     & $python -m pip install -r (Join-Path $root 'requirements.txt')
-    if ($LASTEXITCODE) { throw 'Could not install the CPU runtime.' }
+    if ($LASTEXITCODE) { throw 'Could not install the dependencies (requirements.txt).' }
 }
 $dir = if ($env:CETUS_MODEL_DIR) { $env:CETUS_MODEL_DIR } else { Join-Path $root 'models' }
 $model = Join-Path $dir 'yolo11s.onnx'
