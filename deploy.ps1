@@ -8,8 +8,8 @@ if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'tools\run_source.ps1')) {
 }
 $ProgressPreference = 'SilentlyContinue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-$Owner = '0000000042'; $Repo = 'Cetus'; $Tag = 'v1.1.0'
-$ArchiveSHA256 = '2e48c88555b5ecfcbc36c662ec74f8bbef239a5be08b25a7be3a2bff7d84d5fa'
+$Owner = '0000000042'; $Repo = 'Cetus'; $Tag = 'v1.2.0'
+$ArchiveSHA256 = '05C35A00418D5CD4C93D259D09899EE9A8AFA538C3466AD1B7B5E6393D1CAA96'
 $Name  = 'Cetus AI识别框工具'
 $Dest  = if ($env:CETUS_INSTALL_ROOT) { $env:CETUS_INSTALL_ROOT } else { Join-Path $env:USERPROFILE 'DFY\Cetus' }
 $Base  = "https://github.com/$Owner/$Repo/releases/download/$Tag"

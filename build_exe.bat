@@ -4,7 +4,7 @@ cd /d "%~dp0"
 rem The CPU-only onnxruntime and onnxruntime-directml share one package folder: remove both, then install.
 python -m pip uninstall -y onnxruntime onnxruntime-directml >nul 2>&1
 python -m pip install -r requirements.txt pyinstaller || goto :err
-python -m PyInstaller --noconfirm --onedir --contents-directory _runtime-1.1 --noupx --windowed --name Cetus --icon src\icon.ico --paths src --hidden-import hud_app --hidden-import wavecomplexity --hidden-import dfy_runtime --exclude-module matplotlib --exclude-module scipy --exclude-module pandas src\launcher.py || goto :err
+python -m PyInstaller --noconfirm --onedir --contents-directory _runtime-1.2 --noupx --windowed --name Cetus --icon src\icon.ico --paths src --hidden-import hud_app --hidden-import wavecomplexity --hidden-import dfy_runtime --exclude-module matplotlib --exclude-module scipy --exclude-module pandas src\launcher.py || goto :err
 copy /y label_map.json dist\Cetus\ >nul
 copy /y LICENSE dist\Cetus\ >nul
 copy /y THIRD_PARTY_NOTICES.md dist\Cetus\ >nul
